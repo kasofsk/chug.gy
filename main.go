@@ -29,7 +29,7 @@
 // CHUG_SITE_HOST among them, and both files exist and are long enough. The
 // files are read when needed, not at start.
 //
-//	CHUG_SITE_OIDC_ISSUER              the issuer, https://auth.vteng.io; the
+//	CHUG_SITE_OIDC_ISSUER              the issuer, https://auth.chug.gy; the
 //	                                   browser is sent to <issuer>/oauth2/auth
 //	CHUG_SITE_OIDC_INTERNAL_URL        the same Hydra over the pod network; the
 //	                                   code is redeemed at <it>/oauth2/token and
@@ -98,8 +98,8 @@ func init() {
 // runner's page moves. /docs and /llms.txt are among them only when the docs
 // are not rendered here.
 var redirects = map[string]string{
-	"/app":     "https://chuggy.vteng.io/",
-	"/sign-in": "https://chuggy.vteng.io/",
+	"/app":     "https://app.chug.gy/",
+	"/sign-in": "https://app.chug.gy/",
 	"/github":  "https://github.com/kasofsk",
 	"/linux":   "https://github.com/kasofsk/chuggy-linux#readme",
 	"/mac":     "https://github.com/kasofsk/chuggy-darwin#readme",

@@ -28,7 +28,7 @@ Serves on `:8080` with the form writing under `dist/` and the docs read from
 | `CHUG_SITE_DATA` | The directory `requests.jsonl`, `events.db`, the daily salt and `tmp/` are kept in. Unset, the form answers 503 and `POST /e` answers 204 and keeps nothing. |
 | `CHUG_SITE_ADMIN_TOKEN_FILE` | A file holding the bearer token `GET /admin/requests` takes. Unset, the route is 404. |
 | `CHUG_SITE_HOST` | The canonical host. A request for another host is redirected to it, except on loopback and for `/healthz`. |
-| `CHUG_SITE_OIDC_ISSUER` | The issuer, `https://auth.vteng.io` on chug.gy. The browser is sent to `<issuer>/oauth2/auth`. |
+| `CHUG_SITE_OIDC_ISSUER` | The issuer, `https://auth.chug.gy` on chug.gy. The browser is sent to `<issuer>/oauth2/auth`. |
 | `CHUG_SITE_OIDC_INTERNAL_URL` | The same Hydra over the pod network, `http://hydra-public.ory.svc.cluster.local:4444`. The code is redeemed at `<it>/oauth2/token` and keys are read from `<it>/.well-known/jwks.json`; no discovery document is fetched. |
 | `CHUG_SITE_OIDC_CLIENT_ID` | The Hydra client, `chuggy-chug-gy`. |
 | `CHUG_SITE_OIDC_CLIENT_SECRET_FILE` | A file holding that client's secret. Read when needed, not at start. |
