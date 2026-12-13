@@ -24,11 +24,11 @@ import (
 )
 
 const (
-	testIssuer = "https://auth.vteng.io"
+	testIssuer = "https://auth.chug.gy"
 	testClient = "chuggy-chug-gy"
 	testSecret = "s3cret-value"
 	testSub    = "person-1"
-	testPrince = "21:https://auth.vteng.io" + testSub
+	testPrince = "20:https://auth.chug.gy" + testSub
 )
 
 // A Hydra's token endpoint and keys, signing real JWTs with a test key.
@@ -466,7 +466,7 @@ func TestSessionTamperedOrExpired(t *testing.T) {
 
 	payload, _, _ := strings.Cut(good, ".")
 	forged := seal([]byte("not the session key, not at all"), "session", sessionClaims{Principal: testPrince, Expires: e.now.Add(time.Hour).Unix()})
-	other, _ := json.Marshal(sessionClaims{Principal: "21:https://auth.vteng.iostranger", Expires: e.now.Add(time.Hour).Unix()})
+	other, _ := json.Marshal(sessionClaims{Principal: "20:https://auth.chug.gystranger", Expires: e.now.Add(time.Hour).Unix()})
 	for name, value := range map[string]string{
 		"forged":    forged,
 		"swapped":   base64.RawURLEncoding.EncodeToString(other) + "." + strings.SplitN(good, ".", 2)[1],
