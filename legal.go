@@ -51,6 +51,7 @@ var policyDefs = []policyDef{
 	}},
 	{Slug: "privacy", Title: "Privacy Policy", Short: "Privacy", Versions: []versionDef{
 		{Version: "2026-11-27", Digest: "sha256:5a513c5678d3269680c578985d9486c949cc57e73942f0a43fb0661d218e9a65"},
+		{Version: "2026-12-20", Digest: "sha256:ebb2756a67dc7c52349e926aa5b73ac1997afccb0e63b61899967dcc0bb4f5ab"},
 	}},
 }
 

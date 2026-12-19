@@ -19,7 +19,7 @@ This policy explains what Chuggy, Inc. (“Chuggy”, “we”) collects when yo
 
 ## 1. Information we collect
 
-**Your account.** You sign in with GitHub. GitHub gives us your GitHub user ID, your username and the email address on your GitHub account. We also check which GitHub organizations and app installations you can act for, so that you can connect repositories. If someone invites you to a workspace, they give us your GitHub username and email address first. For your account we don’t ask for a name or a photo.
+**Your account.** You sign in with GitHub. GitHub gives us your GitHub user ID, your username and the email address on your GitHub account. We also check which GitHub organizations and app installations you can act for, so that you can connect repositories. If someone invites you to a workspace, they give us your GitHub username and email address first. To confirm that an email address is yours, we send a code to it. For your account we don’t ask for a name or a photo.
 
 **Your agreement to our terms.** When you agree to our Terms of Service or to this policy, we record which version you agreed to, when you agreed, and the IP address and browser type the request came from.
 
@@ -56,6 +56,7 @@ We don’t charge for the Service today. If that changes, a payment processor wi
 We use the information above to:
 
 - run the Service: sign you in, work out what you are allowed to do, send work to your runners, show you the record, and land work in your repositories;
+- send you the email the Service needs, such as a code that confirms your email address;
 - keep the Service secure and prevent abuse;
 - support you, and find and fix problems;
 - understand how the Service is used, in counts and measurements such as volumes, durations and failure rates, so that we can plan and improve it;
@@ -89,7 +90,7 @@ We don’t sell your personal information, and we don’t share it for targeted 
 
 **Model providers and services you connect.** Your runner sends prompts and code straight to the model provider you chose, for example Anthropic, OpenAI, Amazon Bedrock, Google Vertex AI or Microsoft Foundry, under your own account and that provider’s terms. That exchange does not pass through us. If you connect a cloud account to a project, the short-lived identity tokens we issue for your jobs name your workspace, project, ticket and repository to that provider. The agent software your runner runs, such as Claude Code or Codex, may also send usage data to its maker under the maker’s own policy. If we ever run agent work for you on our own servers, we will tell you first how that differs from what this policy describes.
 
-**Service providers.** A few companies process information for us so that we can run the Service: Cloudflare, which delivers and protects our network traffic, so that traffic passes through its systems; GitHub, for sign-in and for distributing the runner software; the providers of the AI tools described in section 3; and the provider that hosts our company email. Each receives only what its role requires.
+**Service providers.** A few companies process information for us so that we can run the Service: Cloudflare, which delivers and protects our network traffic, so that traffic passes through its systems, sends the Service’s email and stores our backups; Microsoft, whose Azure cloud runs our servers; GitHub, for sign-in and for distributing the runner software; the providers of the AI tools described in section 3; and the provider that hosts our company email. Each receives only what its role requires.
 
 **Legal reasons.** We may disclose information when we believe in good faith that the law requires it, such as in response to a subpoena or court order, or when it is necessary to protect the rights, property or safety of Chuggy, our users or the public. If we receive a legal demand for your information, we will tell you before we respond unless the law forbids it or there is an emergency.
 
@@ -101,7 +102,7 @@ We may publish or share statistics that cannot be used to identify you or your w
 
 ## 5. Where information is kept
 
-We store and process information on servers we operate in the United States. If you use the Service from another country, your information is transferred to the United States, where privacy laws may differ from those where you live. Where the law requires safeguards for that transfer, such as standard contractual clauses, we will put them in place.
+Our servers run in Microsoft Azure data centers in the United States, and Cloudflare keeps our backups in data centers in eastern North America. If you use the Service from another country, your information is transferred to North America, where privacy laws may differ from those where you live. Where the law requires safeguards for that transfer, such as standard contractual clauses, we will put them in place.
 
 ## 6. How long we keep it
 
