@@ -1,13 +1,16 @@
 package main
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/csv"
 	"encoding/json"
+	"fmt"
 	"io/fs"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -19,15 +22,20 @@ import (
 	"testing"
 	"time"
 
+	v1 "github.com/authzed/authzed-go/proto/authzed/api/v1"
 	"github.com/go-jose/go-jose/v4"
 	"github.com/go-jose/go-jose/v4/jwt"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 )
 
 const (
 	testIssuer = "https://auth.chug.gy"
 	testClient = "chuggy-chug-gy"
 	testSecret = "s3cret-value"
-	testSub    = "person-1"
+	testSub    = "person?1"
 	testPrince = "20:https://auth.chug.gy" + testSub
 )
 
@@ -99,57 +107,112 @@ func newFakeHydra(t *testing.T) *fakeHydra {
 	return f
 }
 
-// Keto's check: what it says, and who was asked.
-type fakeKeto struct {
-	*httptest.Server
+const testSpicedbKey = "preshared-test-key"
+
+// The expected request, as literals: the encoder is not asked.
+const (
+	wantSiteID = "bWFpbg"
+	wantUserID = "MjA6aHR0cHM6Ly9hdXRoLmNodWcuZ3lwZXJzb24_MQ"
+)
+
+// SpiceDB's check, in process: what it says, and who was asked.
+type fakeSpicedb struct {
+	v1.UnimplementedPermissionsServiceServer
+	addr string
+	stop func()
+
 	mu      sync.Mutex
-	allowed bool
-	status  int
-	body    string
-	asked   []url.Values
+	answer  v1.CheckPermissionResponse_Permissionship
+	err     error
+	asked   int
+	problem string // the first thing wrong with a request, or ""
+	users   []string
 }
 
-func newFakeKeto(t *testing.T) *fakeKeto {
-	k := &fakeKeto{allowed: true}
-	k.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+func newFakeSpicedb(t *testing.T) *fakeSpicedb {
+	t.Helper()
+	k := &fakeSpicedb{answer: v1.CheckPermissionResponse_PERMISSIONSHIP_HAS_PERMISSION}
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := grpc.NewServer()
+	v1.RegisterPermissionsServiceServer(srv, k)
+	go srv.Serve(l)
+	k.addr, k.stop = l.Addr().String(), srv.Stop
+	t.Cleanup(func() {
+		srv.Stop()
 		k.mu.Lock()
 		defer k.mu.Unlock()
-		if r.URL.Path != "/relation-tuples/check/openapi" {
-			http.NotFound(w, r)
-			return
+		if k.problem != "" {
+			t.Errorf("SpiceDB was asked wrong: %s", k.problem)
 		}
-		k.asked = append(k.asked, r.URL.Query())
-		if k.status != 0 {
-			w.WriteHeader(k.status)
-		}
-		if k.body != "" {
-			w.Write([]byte(k.body))
-			return
-		}
-		json.NewEncoder(w).Encode(map[string]bool{"allowed": k.allowed})
-	}))
-	t.Cleanup(k.Close)
+	})
 	return k
 }
 
-func (k *fakeKeto) set(allowed bool) { k.mu.Lock(); k.allowed = allowed; k.mu.Unlock() }
-func (k *fakeKeto) count() int       { k.mu.Lock(); defer k.mu.Unlock(); return len(k.asked) }
+func (k *fakeSpicedb) CheckPermission(ctx context.Context, req *v1.CheckPermissionRequest) (*v1.CheckPermissionResponse, error) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	k.asked++
+	bad := func(format string, args ...any) {
+		if k.problem == "" {
+			k.problem = fmt.Sprintf(format, args...)
+		}
+	}
+	md, _ := metadata.FromIncomingContext(ctx)
+	if got := md.Get("authorization"); len(got) != 1 || got[0] != "Bearer "+testSpicedbKey {
+		bad("authorization %q", got)
+	}
+	if r := req.GetResource(); r.GetObjectType() != "site" || r.GetObjectId() != wantSiteID {
+		bad("resource %v", r)
+	}
+	if req.GetPermission() != "read_marketing" {
+		bad("permission %q", req.GetPermission())
+	}
+	sub := req.GetSubject()
+	if sub.GetObject().GetObjectType() != "user" || sub.GetOptionalRelation() != "" {
+		bad("subject %v", sub)
+	}
+	k.users = append(k.users, sub.GetObject().GetObjectId())
+	if sub.GetObject().GetObjectId() != wantUserID {
+		bad("user id %q", sub.GetObject().GetObjectId())
+	}
+	if !req.GetConsistency().GetFullyConsistent() {
+		bad("consistency %v", req.GetConsistency())
+	}
+	if k.err != nil {
+		return nil, k.err
+	}
+	return &v1.CheckPermissionResponse{Permissionship: k.answer}, nil
+}
+
+func (k *fakeSpicedb) set(allowed bool) {
+	p := v1.CheckPermissionResponse_PERMISSIONSHIP_NO_PERMISSION
+	if allowed {
+		p = v1.CheckPermissionResponse_PERMISSIONSHIP_HAS_PERMISSION
+	}
+	k.mu.Lock()
+	k.answer = p
+	k.mu.Unlock()
+}
+func (k *fakeSpicedb) count() int { k.mu.Lock(); defer k.mu.Unlock(); return k.asked }
 
 type adminEnv struct {
-	s     *server
-	h     http.Handler
-	hydra *fakeHydra
-	keto  *fakeKeto
-	dir   string
-	now   time.Time
-	key   []byte
-	cfg   config
+	s       *server
+	h       http.Handler
+	hydra   *fakeHydra
+	spicedb *fakeSpicedb
+	dir     string
+	now     time.Time
+	key     []byte
+	cfg     config
 }
 
 func newAdminEnv(t *testing.T) *adminEnv {
 	t.Helper()
 	dir := t.TempDir()
-	e := &adminEnv{hydra: newFakeHydra(t), keto: newFakeKeto(t), dir: dir, now: time.Now(),
+	e := &adminEnv{hydra: newFakeHydra(t), spicedb: newFakeSpicedb(t), dir: dir, now: time.Now(),
 		key: []byte("0123456789abcdef0123456789abcdef-key")}
 	write := func(name string, b []byte) string {
 		p := filepath.Join(dir, name)
@@ -164,7 +227,7 @@ func newAdminEnv(t *testing.T) *adminEnv {
 		admin: adminConfig{
 			issuer: testIssuer, internalURL: e.hydra.URL, clientID: testClient,
 			secretFile: write("secret", []byte(testSecret+"\n")), sessionKeyFile: write("key", e.key),
-			ketoURL: e.keto.URL,
+			spicedbEndpoint: e.spicedb.addr, spicedbKeyFile: write("spicedb-key", []byte(testSpicedbKey+"\n")),
 		},
 	}
 	e.start(t)
@@ -301,11 +364,11 @@ func TestRoundTrip(t *testing.T) {
 	if !unseal(e.key, "session", sc.Value, &claims) || claims.Principal != testPrince {
 		t.Errorf("the session names %+v, want %s", claims, testPrince)
 	}
-	e.keto.mu.Lock()
-	asked := e.keto.asked[0]
-	e.keto.mu.Unlock()
-	if asked.Get("namespace") != "Site" || asked.Get("object") != "main" || asked.Get("relation") != "read_marketing" || asked.Get("subject_id") != testPrince {
-		t.Errorf("keto was asked %v", asked)
+	e.spicedb.mu.Lock()
+	problem := e.spicedb.problem
+	e.spicedb.mu.Unlock()
+	if e.spicedb.count() == 0 || problem != "" {
+		t.Errorf("SpiceDB was asked wrong: %s", problem)
 	}
 	w = b.do("GET", "/admin/pages", nil)
 	if w.Code != 200 || !strings.Contains(w.Body.String(), "chug.gy admin") {
@@ -338,9 +401,9 @@ func TestLoopbackRedirectAndCookies(t *testing.T) {
 	}
 }
 
-func TestRefusedByKeto(t *testing.T) {
+func TestRefusedBySpicedb(t *testing.T) {
 	e := newAdminEnv(t)
-	e.keto.set(false)
+	e.spicedb.set(false)
 	b := e.browser()
 	w := b.signIn(t, "/admin")
 	if w.Code != 403 || !strings.Contains(w.Body.String(), "can&#39;t open the dashboard") {
@@ -354,18 +417,21 @@ func TestRefusedByKeto(t *testing.T) {
 	}
 }
 
-func TestKetoDown(t *testing.T) {
-	for name, set := range map[string]func(k *fakeKeto){
-		"error status": func(k *fakeKeto) { k.status = 500 },
-		"not json":     func(k *fakeKeto) { k.body = "nope" },
-		"no answer":    func(k *fakeKeto) { k.body = "{}" },
+func TestSpicedbDown(t *testing.T) {
+	for name, set := range map[string]func(k *fakeSpicedb){
+		"error status": func(k *fakeSpicedb) { k.err = status.Error(codes.Internal, "boom") },
+		"unavailable":  func(k *fakeSpicedb) { k.err = status.Error(codes.Unavailable, "down") },
+		"conditional":  func(k *fakeSpicedb) { k.answer = v1.CheckPermissionResponse_PERMISSIONSHIP_CONDITIONAL_PERMISSION },
+		"unspecified":  func(k *fakeSpicedb) { k.answer = v1.CheckPermissionResponse_PERMISSIONSHIP_UNSPECIFIED },
 	} {
 		t.Run(name, func(t *testing.T) {
 			e := newAdminEnv(t)
 			b := e.browser()
 			b.mustSignIn(t)
-			set(e.keto)
-			e.now = e.now.Add(2 * ketoTTL)
+			e.spicedb.mu.Lock()
+			set(e.spicedb)
+			e.spicedb.mu.Unlock()
+			e.now = e.now.Add(2 * permissionTTL)
 			if w := b.do("GET", "/admin", nil); w.Code != 503 {
 				t.Errorf("the page answered %d", w.Code)
 			}
@@ -377,10 +443,57 @@ func TestKetoDown(t *testing.T) {
 	e := newAdminEnv(t)
 	b := e.browser()
 	b.mustSignIn(t)
-	e.keto.Close()
-	e.now = e.now.Add(2 * ketoTTL)
+	e.spicedb.stop()
+	e.now = e.now.Add(2 * permissionTTL)
 	if w := b.do("GET", "/admin", nil); w.Code != 503 {
-		t.Errorf("with keto gone the page answered %d", w.Code)
+		t.Errorf("with SpiceDB gone the page answered %d", w.Code)
+	}
+}
+
+func TestIDsAreUnpaddedBase64URL(t *testing.T) {
+	for in, want := range map[string]string{"main": "bWFpbg", "20:https://auth.chug.gyperson?1": wantUserID, "a": "YQ", "ab": "YWI"} {
+		got, ok := spicedbID(in)
+		if !ok || got != want {
+			t.Errorf("spicedbID(%q) = %q, want %q", in, got, want)
+		}
+		if raw, err := base64.RawURLEncoding.DecodeString(got); err != nil || string(raw) != in {
+			t.Errorf("%q does not decode to %q", got, in)
+		}
+	}
+	if _, ok := spicedbID(strings.Repeat("x", 768)); !ok {
+		t.Error("768 bytes were refused")
+	}
+	if _, ok := spicedbID(strings.Repeat("x", 769)); ok {
+		t.Error("769 bytes were encoded")
+	}
+}
+
+func TestLongPrincipalNeverSent(t *testing.T) {
+	e := newAdminEnv(t)
+	e.hydra.claims = func(c map[string]any) { c["sub"] = strings.Repeat("s", 800) }
+	w := e.browser().signIn(t, "/admin")
+	if w.Code != 503 {
+		t.Errorf("answered %d", w.Code)
+	}
+	if e.spicedb.count() != 0 {
+		t.Error("a principal past 768 bytes was sent")
+	}
+}
+
+func TestSiteStartsWithSpicedbUnreachable(t *testing.T) {
+	e := newAdminEnv(t)
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.cfg.admin.spicedbEndpoint = l.Addr().String()
+	l.Close()
+	e.start(t)
+	if w := get(e.h, "chug.gy", "/"); w.Code != 200 {
+		t.Errorf("/ answered %d", w.Code)
+	}
+	if e.spicedb.count() != 0 {
+		t.Error("something was asked")
 	}
 }
 
@@ -442,8 +555,8 @@ func TestBadIDTokens(t *testing.T) {
 			if b.cookies[sessionCookie] != nil {
 				t.Error("a session was set")
 			}
-			if e.keto.count() != 0 {
-				t.Error("keto was asked about an unverified person")
+			if e.spicedb.count() != 0 {
+				t.Error("SpiceDB was asked about an unverified person")
 			}
 		})
 	}
@@ -493,13 +606,13 @@ func TestRevokedGrantAfterCache(t *testing.T) {
 	b := e.browser()
 	b.mustSignIn(t)
 	b.do("GET", "/admin", nil)
-	asked := e.keto.count()
+	asked := e.spicedb.count()
 	b.do("GET", "/admin/pages", nil)
-	if e.keto.count() != asked {
-		t.Error("keto was asked again inside the cache")
+	if e.spicedb.count() != asked {
+		t.Error("SpiceDB was asked again inside the cache")
 	}
-	e.keto.set(false)
-	e.now = e.now.Add(ketoTTL - time.Second)
+	e.spicedb.set(false)
+	e.now = e.now.Add(permissionTTL - time.Second)
 	if w := b.do("GET", "/admin", nil); w.Code != 200 {
 		t.Errorf("inside the cache the page answered %d", w.Code)
 	}
@@ -552,15 +665,18 @@ func TestReturnPageStaysInAdmin(t *testing.T) {
 func TestAdminOffWithoutConfiguration(t *testing.T) {
 	paths := []string{"/admin", "/admin/", "/admin/pages", "/admin/pages/home", "/admin/traffic", "/admin/tests", "/admin/requests.csv", "/admin/callback", "/admin/admin.css"}
 	breakers := map[string]func(e *adminEnv){
-		"issuer":      func(e *adminEnv) { e.cfg.admin.issuer = "" },
-		"internal":    func(e *adminEnv) { e.cfg.admin.internalURL = "" },
-		"client":      func(e *adminEnv) { e.cfg.admin.clientID = "" },
-		"secret file": func(e *adminEnv) { e.cfg.admin.secretFile = "" },
-		"secret gone": func(e *adminEnv) { e.cfg.admin.secretFile = filepath.Join(e.dir, "absent") },
-		"key file":    func(e *adminEnv) { e.cfg.admin.sessionKeyFile = "" },
-		"key short":   func(e *adminEnv) { os.WriteFile(e.cfg.admin.sessionKeyFile, []byte("too short\n"), 0o600) },
-		"keto":        func(e *adminEnv) { e.cfg.admin.ketoURL = "" },
-		"host":        func(e *adminEnv) { e.cfg.host = "" },
+		"issuer":            func(e *adminEnv) { e.cfg.admin.issuer = "" },
+		"internal":          func(e *adminEnv) { e.cfg.admin.internalURL = "" },
+		"client":            func(e *adminEnv) { e.cfg.admin.clientID = "" },
+		"secret file":       func(e *adminEnv) { e.cfg.admin.secretFile = "" },
+		"secret gone":       func(e *adminEnv) { e.cfg.admin.secretFile = filepath.Join(e.dir, "absent") },
+		"key file":          func(e *adminEnv) { e.cfg.admin.sessionKeyFile = "" },
+		"key short":         func(e *adminEnv) { os.WriteFile(e.cfg.admin.sessionKeyFile, []byte("too short\n"), 0o600) },
+		"endpoint":          func(e *adminEnv) { e.cfg.admin.spicedbEndpoint = "" },
+		"spicedb key unset": func(e *adminEnv) { e.cfg.admin.spicedbKeyFile = "" },
+		"spicedb key gone":  func(e *adminEnv) { e.cfg.admin.spicedbKeyFile = filepath.Join(e.dir, "absent") },
+		"spicedb key empty": func(e *adminEnv) { os.WriteFile(e.cfg.admin.spicedbKeyFile, []byte("\n"), 0o600) },
+		"host":              func(e *adminEnv) { e.cfg.host = "" },
 	}
 	for name, breakIt := range breakers {
 		t.Run(name, func(t *testing.T) {
@@ -610,8 +726,10 @@ func TestBearerRouteUnchanged(t *testing.T) {
 	b := e.browser()
 	b.mustSignIn(t)
 	assertBearerRoute(t, e) // a session changes nothing
-	e.keto.set(false)
-	e.keto.status = 500
+	e.spicedb.set(false)
+	e.spicedb.mu.Lock()
+	e.spicedb.err = status.Error(codes.Internal, "boom")
+	e.spicedb.mu.Unlock()
 	assertBearerRoute(t, e)
 	// A session cookie is not a token, and the route never sends anyone to sign in.
 	if w := b.do("GET", "/admin/requests", nil); w.Code != 401 {

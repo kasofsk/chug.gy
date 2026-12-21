@@ -390,10 +390,10 @@ func TestStatsPagesNeedSignIn(t *testing.T) {
 	}
 }
 
-func TestStatsPagesRefusedByKeto(t *testing.T) {
+func TestStatsPagesRefusedBySpicedb(t *testing.T) {
 	e, b := statsEnv(t)
-	e.keto.set(false)
-	e.now = e.now.Add(2 * ketoTTL)
+	e.spicedb.set(false)
+	e.now = e.now.Add(2 * permissionTTL)
 	for _, p := range []string{"/admin/traffic", "/admin/tests"} {
 		if w := b.do("GET", p, nil); w.Code != 403 {
 			t.Errorf("%s after the permit went: %d", p, w.Code)

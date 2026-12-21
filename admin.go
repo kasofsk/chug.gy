@@ -27,28 +27,35 @@ import (
 	"sync"
 	"time"
 
+	v1 "github.com/authzed/authzed-go/proto/authzed/api/v1"
+	"github.com/authzed/authzed-go/v1"
+	"github.com/authzed/grpcutil"
 	"github.com/coreos/go-oidc/v3/oidc"
 	"golang.org/x/oauth2"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 )
 
 // The dashboard at /admin. A person signs in with their chuggy account at
-// Hydra, and the site asks Keto whether they hold Site:main#read_marketing
-// before it shows anything. GET /admin/requests, the bearer route, is
+// Hydra, and the site asks SpiceDB whether they hold read_marketing on
+// site:main before it shows anything. GET /admin/requests, the bearer route, is
 // separate and never comes through here.
 
 type adminConfig struct {
-	issuer         string
-	internalURL    string
-	clientID       string
-	secretFile     string
-	sessionKeyFile string
-	ketoURL        string
+	issuer          string
+	internalURL     string
+	clientID        string
+	secretFile      string
+	sessionKeyFile  string
+	spicedbEndpoint string // host:port, plaintext inside the cluster
+	spicedbKeyFile  string // the preshared key, read once at start
 }
 
 const (
-	sessionLife = 12 * time.Hour
-	flowLife    = 10 * time.Minute
-	ketoTTL     = 60 * time.Second
+	sessionLife       = 12 * time.Hour
+	flowLife          = 10 * time.Minute
+	permissionTTL     = 60 * time.Second
+	permissionTimeout = 10 * time.Second
 
 	sessionCookie = "chug_admin"
 	flowCookie    = "chug_admin_flow"
@@ -79,43 +86,45 @@ func readSecret(file string, min int) []byte {
 // is a 404.
 func (s *server) adminCreds() *adminCreds {
 	c := s.cfg.admin
-	if s.cfg.host == "" || c.issuer == "" || c.internalURL == "" || c.clientID == "" || c.ketoURL == "" {
+	if s.cfg.host == "" || c.issuer == "" || c.internalURL == "" || c.clientID == "" {
 		return nil
 	}
 	secret, key := readSecret(c.secretFile, 1), readSecret(c.sessionKeyFile, 32)
-	if secret == nil || key == nil {
+	if s.auth.perms == nil || secret == nil || key == nil {
 		return nil
 	}
 	return &adminCreds{secret: secret, key: key}
 }
 
 // The state the dashboard keeps between requests: the clients it calls out
-// with, the verifier, and what Keto last said of each person.
+// with, the verifier, and what SpiceDB last said of each person.
 type adminAuth struct {
 	client *http.Client
 	now    func() time.Time
+	perms  v1.PermissionsServiceClient // nil: admin is not configured
 
 	once     sync.Once
 	verifier *oidc.IDTokenVerifier
 
 	mu    sync.Mutex
-	cache map[string]ketoAnswer
+	cache map[string]permissionAnswer
 }
 
-type ketoAnswer struct {
+type permissionAnswer struct {
 	allowed bool
 	until   time.Time
 }
 
-func newAdminAuth() *adminAuth {
+func newAdminAuth(c adminConfig) *adminAuth {
 	return &adminAuth{
-		now: time.Now,
+		now:   time.Now,
+		perms: newPermissionClient(c),
 		client: &http.Client{
 			Timeout: 10 * time.Second,
 			// A redirect would carry the client secret somewhere unnamed.
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
-		cache: map[string]ketoAnswer{},
+		cache: map[string]permissionAnswer{},
 	}
 }
 
@@ -273,45 +282,76 @@ func randomToken() string {
 	return base64.RawURLEncoding.EncodeToString(b)
 }
 
-// ------------------------------------------------------------------- keto --
+// -------------------------------------------------------------- spicedb --
 
-// Asks Keto whether the principal may read the marketing pages. Only a clean
-// 200 with a boolean is an answer; anything else is an error.
-func (s *server) ketoAllows(ctx context.Context, principal string) (bool, error) {
-	base, err := url.Parse(strings.TrimRight(s.cfg.admin.ketoURL, "/"))
+// SpiceDB's own limit on an ID is 1024 bytes; chuggy encodes text up to this
+// many bytes and sends nothing longer.
+const maxIDText = 768
+
+// An ID as chuggy writes it (spicedbId in src/adapters/spicedb/client.ts): the
+// text's UTF-8 bytes in unpadded base64url.
+func spicedbID(text string) (string, bool) {
+	if len(text) > maxIDText {
+		return "", false
+	}
+	return base64.RawURLEncoding.EncodeToString([]byte(text)), true
+}
+
+// Makes the one SpiceDB client the site keeps, or nil while admin is not
+// configured. The key file is read once, here, less one final newline, as
+// chuggy reads it. NewClient connects lazily: nothing calls SpiceDB at start.
+func newPermissionClient(c adminConfig) v1.PermissionsServiceClient {
+	if c.spicedbEndpoint == "" || c.spicedbKeyFile == "" {
+		return nil
+	}
+	raw, err := os.ReadFile(c.spicedbKeyFile)
+	if err != nil {
+		return nil
+	}
+	key := strings.TrimSuffix(string(raw), "\n")
+	if key == "" {
+		return nil
+	}
+	client, err := authzed.NewClient(c.spicedbEndpoint,
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpcutil.WithInsecureBearerToken(key))
+	if err != nil {
+		log.Printf("admin: spicedb: no client, admin is off: %v", err)
+		return nil
+	}
+	return client
+}
+
+// Asks SpiceDB whether the principal may read the marketing pages. Only
+// HAS_PERMISSION permits and only NO_PERMISSION refuses; anything else is an
+// error.
+func (s *server) mayReadMarketing(ctx context.Context, principal string) (bool, error) {
+	if s.auth.perms == nil {
+		return false, errors.New("no client")
+	}
+	user, ok := spicedbID(principal)
+	if !ok {
+		return false, errors.New("principal too long to ask about")
+	}
+	site, _ := spicedbID("main")
+	ctx, cancel := context.WithTimeout(ctx, permissionTimeout)
+	defer cancel()
+	resp, err := s.auth.perms.CheckPermission(ctx, &v1.CheckPermissionRequest{
+		Consistency: &v1.Consistency{Requirement: &v1.Consistency_FullyConsistent{FullyConsistent: true}},
+		Resource:    &v1.ObjectReference{ObjectType: "site", ObjectId: site},
+		Permission:  "read_marketing",
+		Subject:     &v1.SubjectReference{Object: &v1.ObjectReference{ObjectType: "user", ObjectId: user}},
+	})
 	if err != nil {
 		return false, err
 	}
-	u := base.JoinPath("relation-tuples", "check", "openapi")
-	u.RawQuery = url.Values{
-		"namespace":  {"Site"},
-		"object":     {"main"},
-		"relation":   {"read_marketing"},
-		"subject_id": {principal},
-	}.Encode()
-	req, err := http.NewRequestWithContext(ctx, "GET", u.String(), nil)
-	if err != nil {
-		return false, err
+	switch resp.Permissionship {
+	case v1.CheckPermissionResponse_PERMISSIONSHIP_HAS_PERMISSION:
+		return true, nil
+	case v1.CheckPermissionResponse_PERMISSIONSHIP_NO_PERMISSION:
+		return false, nil
 	}
-	resp, err := s.auth.client.Do(req)
-	if err != nil {
-		return false, err
-	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
-	if err != nil {
-		return false, err
-	}
-	if resp.StatusCode != http.StatusOK {
-		return false, fmt.Errorf("keto answered %d", resp.StatusCode)
-	}
-	var answer struct {
-		Allowed *bool `json:"allowed"`
-	}
-	if err := json.Unmarshal(body, &answer); err != nil || answer.Allowed == nil {
-		return false, errors.New("keto gave no clear answer")
-	}
-	return *answer.Allowed, nil
+	return false, fmt.Errorf("no clear answer (%s)", resp.Permissionship)
 }
 
 // The same, remembered for a minute per person unless fresh is set.
@@ -326,7 +366,7 @@ func (s *server) permitted(ctx context.Context, principal string, fresh bool) (b
 			return got.allowed, nil
 		}
 	}
-	allowed, err := s.ketoAllows(ctx, principal)
+	allowed, err := s.mayReadMarketing(ctx, principal)
 	if err != nil {
 		return false, err
 	}
@@ -339,7 +379,7 @@ func (s *server) permitted(ctx context.Context, principal string, fresh bool) (b
 			}
 		}
 	}
-	a.cache[principal] = ketoAnswer{allowed: allowed, until: now.Add(ketoTTL)}
+	a.cache[principal] = permissionAnswer{allowed: allowed, until: now.Add(permissionTTL)}
 	return allowed, nil
 }
 
@@ -371,7 +411,7 @@ func (s *server) admin(needSession bool, next func(http.ResponseWriter, *http.Re
 		}
 		ok, err := s.permitted(r.Context(), principal, false)
 		if err != nil {
-			log.Printf("admin: keto: %v", err)
+			log.Printf("admin: spicedb: %v", err)
 			s.errorPage(w, http.StatusServiceUnavailable, "Unavailable", "The permission service could not be reached. Try again in a moment.", true)
 			return
 		}
@@ -441,7 +481,7 @@ func (s *server) callback(w http.ResponseWriter, r *http.Request, c *adminCreds,
 	principal := fmt.Sprintf("%d:%s%s", len(issuer), issuer, id.Subject)
 	ok, err := s.permitted(r.Context(), principal, true)
 	if err != nil {
-		log.Printf("admin: keto: %v", err)
+		log.Printf("admin: spicedb: %v", err)
 		fail(http.StatusServiceUnavailable, "Unavailable", "The permission service could not be reached. Try again in a moment.")
 		return
 	}
