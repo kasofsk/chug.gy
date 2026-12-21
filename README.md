@@ -3,10 +3,10 @@
 chuggy's public site, and the form that asks for an invite. One static Go
 binary serves the pages embedded in it, keeps each request for access as one
 JSON line in a file, counts its own page views in a SQLite file, and serves that file back to the holder of an admin
-token, or to a person signed in at `/admin`. It makes three kinds of call, all
-plain HTTP inside the cluster: to chuggy's Hydra, to redeem a sign-in code and
-read the keys that sign the id_token; and to chuggy's Keto, to ask whether the
-person holds the site permit `read_marketing`.
+token, or to a person signed in at `/admin`. It makes two kinds of call, both
+plaintext inside the cluster: plain HTTP to chuggy's Hydra, to redeem a sign-in
+code and read the keys that sign the id_token; and gRPC to chuggy's SpiceDB, to
+ask whether the person holds the site permit `read_marketing`.
 
 The site is deployed on chuggy's fabric: `cluster/chug-gy/` in
 [gdoteof/chuggy-fabric](https://github.com/gdoteof/chuggy-fabric) runs the
@@ -33,12 +33,13 @@ Serves on `:8080` with the form writing under `dist/` and the docs read from
 | `CHUG_SITE_OIDC_CLIENT_ID` | The Hydra client, `chuggy-chug-gy`. |
 | `CHUG_SITE_OIDC_CLIENT_SECRET_FILE` | A file holding that client's secret. Read when needed, not at start. |
 | `CHUG_SITE_SESSION_KEY_FILE` | A file holding a key of at least 32 bytes that signs the cookies. Read when needed. |
-| `CHUG_SITE_KETO_READ_URL` | Keto's read API, `http://keto-read.ory.svc.cluster.local:4466`. |
+| `CHUG_SITE_SPICEDB_ENDPOINT` | SpiceDB's gRPC address, `host:port`, reached in plaintext. |
+| `CHUG_SITE_SPICEDB_KEY_FILE` | A file holding SpiceDB's preshared key. Read once, at start, less one final newline, so a key that appears or changes after the pod starts needs a restart (`rollout restart`). |
 | `CHUG_SITE_DOCS` | A checkout of [kasofsk/chuggy-docs](https://github.com/kasofsk/chuggy-docs), rendered at `/docs` with `llms.txt` beside it. Unset, both go to GitHub. On chug.gy the site's Deployment sets it from the docs image. |
 
 The dashboard at `/admin` needs every `CHUG_SITE_OIDC_*`, `CHUG_SITE_SESSION_KEY_FILE`
-and `CHUG_SITE_KETO_READ_URL` setting, `CHUG_SITE_HOST` too (it names the
-callback), and both files present and long enough. While any is missing, every
+and `CHUG_SITE_SPICEDB_*` setting, `CHUG_SITE_HOST` too (it names the
+callback), and the files present and long enough (the SpiceDB key non-empty). While any is missing, every
 admin page is a 404; `GET /admin/requests` with the bearer token is not affected.
 
 ```sh
@@ -60,7 +61,7 @@ docker build -t chug.gy .
   published of each, checks them against the files in `legal/published/` when
   the server starts, and serves them at `/<slug>`, `/<slug>/<version>` and
   `/<slug>/<version>.md`.
-- `admin.go` is the dashboard: sign-in with Hydra, the Keto check, the signed
+- `admin.go` is the dashboard: sign-in with Hydra, the SpiceDB check, the signed
   cookies, and the Requests and Pages pages.
 - `admin_stats.go` is the dashboard's Traffic and Tests pages: the range and
   "Show all" parameters, the chart, and what each table shows. `stats.go` is
@@ -221,9 +222,12 @@ curl -H "Authorization: Bearer $TOKEN" https://chug.gy/admin/requests
 pages and links each to a preview; `/admin/traffic` and `/admin/tests` read
 the events. A person signs in with their chuggy account
 (authorization code with PKCE, client `chuggy-chug-gy`); the site then asks
-Keto whether `Site:main#read_marketing` holds for them, and asks again on every
-request, remembering the answer for up to a minute. If Keto cannot be reached
-the answer is 503. The session is a cookie signed with the session key, good
+SpiceDB whether `read_marketing` holds on the site for them, and asks again on
+every request, remembering the answer for up to a minute. The IDs are encoded as
+chuggy encodes them (unpadded base64url of the text): the object is stored as
+`site:bWFpbg` (`main`, encoded), and the person is `user:` and their principal,
+`<length of issuer>:<issuer><subject>`, encoded; text past 768 bytes is never
+sent. If SpiceDB cannot be reached, or does not give a clear answer, the answer is 503. The session is a cookie signed with the session key, good
 for 12 hours. Locally, on loopback, the redirect URI is
 `http://<host>/admin/callback`, which only a Hydra client registered with it,
 or a fake, will complete.

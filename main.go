@@ -6,10 +6,11 @@
 // also measures itself: the pages' own script posts events (views, scrolling,
 // time on the page, clicks, the form) to POST /e, and they are kept in SQLite
 // at events.db beside requests.jsonl, with a visitor ID that changes daily and
-// no address or User-Agent. Nothing else is stored. It makes three kinds of outbound call, all plain HTTP
-// inside the cluster: to chuggy's Hydra, to redeem a sign-in code and read the
-// keys that sign the id_token, and to chuggy's Keto, to ask whether the person
-// may open the dashboard.
+// no address or User-Agent. Nothing else is stored. It makes two kinds of
+// outbound call, both plaintext inside the cluster: plain HTTP to chuggy's
+// Hydra, to redeem a sign-in code and read the keys that sign the id_token,
+// and gRPC to chuggy's SpiceDB, to ask whether the person may open the
+// dashboard.
 //
 // Configuration is the environment:
 //
@@ -26,8 +27,10 @@
 //	                            /docs; unset, /docs and /llms.txt go to GitHub
 //
 // The dashboard at /admin is off (every page 404) until all of these are set,
-// CHUG_SITE_HOST among them, and both files exist and are long enough. The
-// files are read when needed, not at start.
+// CHUG_SITE_HOST among them, and the files exist and are long enough. The
+// client secret and session key are read when needed; the SpiceDB key is read
+// once at start (less one final newline), so a key that appears or changes
+// later waits for a restart.
 //
 //	CHUG_SITE_OIDC_ISSUER              the issuer, https://auth.chug.gy; the
 //	                                   browser is sent to <issuer>/oauth2/auth
@@ -38,8 +41,10 @@
 //	CHUG_SITE_OIDC_CLIENT_SECRET_FILE  a file holding that client's secret
 //	CHUG_SITE_SESSION_KEY_FILE         a file holding at least 32 bytes that sign
 //	                                   the cookies
-//	CHUG_SITE_KETO_READ_URL            Keto's read API, which is asked whether the
-//	                                   person holds Site:main#read_marketing
+//	CHUG_SITE_SPICEDB_ENDPOINT         SpiceDB's gRPC address, host:port, which is
+//	                                   asked whether the person holds
+//	                                   read_marketing on site:main
+//	CHUG_SITE_SPICEDB_KEY_FILE         a file holding SpiceDB's preshared key
 package main
 
 import (
@@ -128,12 +133,13 @@ func configFromEnv() config {
 		host:           os.Getenv("CHUG_SITE_HOST"),
 		docsDir:        os.Getenv("CHUG_SITE_DOCS"),
 		admin: adminConfig{
-			issuer:         os.Getenv("CHUG_SITE_OIDC_ISSUER"),
-			internalURL:    os.Getenv("CHUG_SITE_OIDC_INTERNAL_URL"),
-			clientID:       os.Getenv("CHUG_SITE_OIDC_CLIENT_ID"),
-			secretFile:     os.Getenv("CHUG_SITE_OIDC_CLIENT_SECRET_FILE"),
-			sessionKeyFile: os.Getenv("CHUG_SITE_SESSION_KEY_FILE"),
-			ketoURL:        os.Getenv("CHUG_SITE_KETO_READ_URL"),
+			issuer:          os.Getenv("CHUG_SITE_OIDC_ISSUER"),
+			internalURL:     os.Getenv("CHUG_SITE_OIDC_INTERNAL_URL"),
+			clientID:        os.Getenv("CHUG_SITE_OIDC_CLIENT_ID"),
+			secretFile:      os.Getenv("CHUG_SITE_OIDC_CLIENT_SECRET_FILE"),
+			sessionKeyFile:  os.Getenv("CHUG_SITE_SESSION_KEY_FILE"),
+			spicedbEndpoint: os.Getenv("CHUG_SITE_SPICEDB_ENDPOINT"),
+			spicedbKeyFile:  os.Getenv("CHUG_SITE_SPICEDB_KEY_FILE"),
 		},
 	}
 	if c.listen == "" {
@@ -351,7 +357,7 @@ func newServerWithPolicies(cfg config, files fs.FS, pages []pageDef, slots []slo
 	if err != nil {
 		return nil, fmt.Errorf("the policies: %w", err)
 	}
-	s := &server{cfg: cfg, reg: reg, policies: pols, limit: newLimiter(5, 10*time.Minute), eventLimit: newLimiter(120, time.Minute), auth: newAdminAuth(), started: time.Now(), inflight: make(chan struct{}, maxInFlight)}
+	s := &server{cfg: cfg, reg: reg, policies: pols, limit: newLimiter(5, 10*time.Minute), eventLimit: newLimiter(120, time.Minute), auth: newAdminAuth(cfg.admin), started: time.Now(), inflight: make(chan struct{}, maxInFlight)}
 	if cfg.dataDir != "" {
 		if err := os.MkdirAll(cfg.dataDir, 0o700); err != nil {
 			return nil, fmt.Errorf("the data directory: %w", err)
